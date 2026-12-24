@@ -25,14 +25,17 @@ if (process.argv[2] === "resolutions") {
   }
   content.resolutions = resolutions;
 } else {
+  // Overridable so CI can pin a major line: "latest" resolves to whatever the
+  // registry tags today (Babel 8, ESM-only), which the node <= 10 legs cannot load.
+  const targetVersion = process.env.BABEL_DEP_VERSION || "latest";
   if ("peerDependencies" in content) {
     bumpBabelDependency("peerDependencies", "*");
   }
   if ("devDependencies" in content) {
-    bumpBabelDependency("devDependencies", "latest");
+    bumpBabelDependency("devDependencies", targetVersion);
   }
   if ("dependencies" in content) {
-    bumpBabelDependency("dependencies", "latest");
+    bumpBabelDependency("dependencies", targetVersion);
   }
 }
 

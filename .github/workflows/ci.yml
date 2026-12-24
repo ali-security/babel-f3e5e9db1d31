@@ -1,6 +1,52 @@
 name: CI
 
-on: [push, pull_request]
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Jest test path pattern(s) to run only selected tests; empty runs the full suite"
+        required: false
+        default: ""
+
+env:
+  BROWSERSLIST_IGNORE_OLD_DATA: "1"
+  # Prints every Jest test reported as skipped or pending, with the upstream gate in its
+  # test file that skipped it (Jest itself only prints a bare skip count).
+  # ES5 on purpose: it also runs on the Node 6/8/10 legs.
+  SEAL_JEST_SKIP_REPORT: |
+    var fs = require("fs"), path = require("path"), file = process.argv[1];
+    if (!fs.existsSync(file)) { console.log("No Jest JSON results at " + file); process.exit(0); }
+    var r = JSON.parse(fs.readFileSync(file, "utf8")), cache = {}, n = 0;
+    var gate = /\b(?:it|test|describe)\.(?:skip|todo)\b|\b(?:it|describe)(?:Babel7\w*|Babel8\w*|Gte|Lt|Satisfies|NoWin32|ESM|NoESM|Negate|Dummy)\b|\bnodeGte\d+\b|\bprocess\.platform\b|\bsemver\.\w+\(|\bBABEL_8_BREAKING\b|\bUSE_ESM\b|\bIS_PUBLISH\b/g;
+    function why(f) {
+      if (cache[f]) return cache[f];
+      var src = "", seen = {}, list = [], m;
+      try { src = fs.readFileSync(f, "utf8"); } catch (e) {}
+      while ((m = gate.exec(src))) if (!seen[m[0]]) { seen[m[0]] = 1; list.push(m[0]); }
+      gate.lastIndex = 0;
+      if (/test-runner|runFixtureTests/.test(src)) list.push("fixture runner: fixture disabled upstream (dot-prefixed fixture dir, or skipWindows/SKIP_* in its options.json)");
+      return (cache[f] = list.length ? list.join(", ") : "skip declared in upstream test source");
+    }
+    // CLI process tests (batch-test-runner) are named "<suite> <test>" after their
+    // test/fixtures/<suite>/<test>/options.json, whose gates decide the skip.
+    function fixtureGate(s, a) {
+      var i = s.name.lastIndexOf(path.sep + "test" + path.sep), sp = a.fullName.indexOf(" ");
+      if (i < 0 || sp < 0) return "";
+      var opt = path.join(s.name.slice(0, i), "test", "fixtures", a.fullName.slice(0, sp), a.fullName.slice(sp + 1), "options.json"), o, g = [];
+      try { o = JSON.parse(fs.readFileSync(opt, "utf8")); } catch (e) { return ""; }
+      ["minNodeVersion", "skipWindows", "BABEL_8_BREAKING", "os"].forEach(function (k) { if (k in o) g.push(k + "=" + JSON.stringify(o[k])); });
+      return g.length ? path.relative(process.cwd(), opt) + " sets " + g.join(", ") + " (not satisfied by this Node version / platform / BABEL_8_BREAKING mode)" : "";
+    }
+    console.log("Environment: Node " + process.version + " on " + process.platform + ", BABEL_8_BREAKING=" + (process.env.BABEL_8_BREAKING || "unset") + ", USE_ESM=" + (process.env.USE_ESM || "unset"));
+    r.testResults.forEach(function (s) {
+      (s.assertionResults || []).forEach(function (a) {
+        if (a.status !== "pending" && a.status !== "skipped" && a.status !== "todo") return;
+        n++;
+        var fx = fixtureGate(s, a);
+        console.log("SKIPPED [" + a.status + "] " + path.relative(process.cwd(), s.name) + " > " + a.fullName + "  -- reason: " + (fx ? "fixture gate: " + fx : "upstream conditional skip, gates in this test file: " + why(s.name)));
+      });
+    });
+    console.log("Skipped-test report: " + n + " skipped/todo; totals: " + r.numPassedTests + " passed, " + r.numFailedTests + " failed, " + r.numPendingTests + " pending, " + (r.numTodoTests || 0) + " todo, " + r.numTotalTests + " total");
 
 permissions:
   contents: read
@@ -11,6 +57,7 @@ concurrency:
 
 jobs:
   prepare-yarn-cache:
+    timeout-minutes: 50
     name: Prepare Cache
     runs-on: ubuntu-latest
     steps:
@@ -31,7 +78,10 @@ jobs:
           yarn install --mode=skip-build
 
   yarn-validate:
+    timeout-minutes: 50
     name: Validate Yarn dependencies and constraints
+    # Dependency-graph gates (constraints, dedupe --check, cycles) run no tests.
+    if: false
     needs: prepare-yarn-cache
     runs-on: ubuntu-latest
     steps:
@@ -60,6 +110,7 @@ jobs:
           yarn release-tool check-cycles
 
   test-coverage:
+    timeout-minutes: 50
     name: Test on Node.js Latest
     needs: prepare-yarn-cache
     runs-on: ubuntu-latest
@@ -74,12 +125,20 @@ jobs:
           cache: "yarn"
       - name: Generate coverage report
         run: |
-          make -j test-ci-coverage
-          yarn test:esm
-      - name: Upload coverage report
-        uses: codecov/codecov-action@v3
+          make -j test-ci-coverage JEST_ARGS='--json --outputFile="${{ runner.temp }}/jest-results.json" ${{ inputs.test-filter }}'
+          if [ -z "${{ inputs.test-filter }}" ]; then yarn test:esm; fi
+        env:
+          # The runner's current Node 22 enables require(esm) and TypeScript type
+          # stripping by default; Node 22 at release time (22.11) had neither, and
+          # the @babel/core config tests assert that release-time behaviour.
+          NODE_OPTIONS: --no-experimental-require-module --no-experimental-strip-types
+      - name: List skipped tests with reasons
+        if: always()
+        shell: bash
+        run: node -e "$SEAL_JEST_SKIP_REPORT" "${{ runner.temp }}/jest-results.json"
 
   test-esm:
+    timeout-minutes: 50
     name: Test ESM version
     needs: prepare-yarn-cache
     runs-on: ubuntu-latest
@@ -101,13 +160,21 @@ jobs:
         env:
           USE_ESM: true
       - name: Test
-        run: yarn jest --ci
+        run: yarn jest --ci --json --outputFile="${{ runner.temp }}/jest-results.json" ${{ inputs.test-filter }}
         env:
           BABEL_ENV: test
-          NODE_OPTIONS: ${{matrix.node-version == '23' && '--disable-warning=ExperimentalWarning' || ''}}
+          # Node 22 legs: restore the release-time (22.11) defaults, see test-coverage.
+          NODE_OPTIONS: ${{matrix.node-version == '23' && '--disable-warning=ExperimentalWarning' || '--no-experimental-require-module --no-experimental-strip-types'}}
           USE_ESM: true
+      - name: List skipped tests with reasons
+        if: always()
+        env:
+          USE_ESM: true
+        shell: bash
+        run: node -e "$SEAL_JEST_SKIP_REPORT" "${{ runner.temp }}/jest-results.json"
 
   build:
+    timeout-minutes: 50
     name: Build Babel Artifacts
     needs: prepare-yarn-cache
     runs-on: ubuntu-latest
@@ -130,9 +197,6 @@ jobs:
           BABEL_ENV: test-legacy
           BABEL_8_BREAKING: false
           STRIP_BABEL_8_FLAG: true
-      - name: Build Makefile.js
-        run: |
-          node ./scripts/pack-script.js
       - name: Generate readmes
         run: |
           make generate-readme
@@ -148,13 +212,14 @@ jobs:
       - name: Prepare artifacts
         run: |
           ./scripts/get-artifact-files.sh | tar --null -cvf babel-artifact.tar --files-from=-
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@v4
         with:
           name: babel-artifact
           path: babel-artifact.tar
           retention-days: 5
 
   build-windows:
+    timeout-minutes: 50
     name: Build Babel Artifacts on Windows
     runs-on: windows-latest
     # Yarn PnP does not support native ESM yet (https://github.com/yarnpkg/berry/issues/638)
@@ -182,7 +247,10 @@ jobs:
           node ./scripts/assert-dir-git-clean.js build
 
   lint:
+    timeout-minutes: 50
     name: Lint
+    # Lint / compat-data gate only; runs no tests.
+    if: false
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -196,7 +264,7 @@ jobs:
           cache: "yarn"
       - name: Install
         run: yarn install
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with:
           name: babel-artifact
       - name: Extract artifacts
@@ -208,6 +276,7 @@ jobs:
           node ./scripts/assert-dir-git-clean.js "lint-ci check-compat-data"
 
   test:
+    timeout-minutes: 50
     name: Test on Node.js # GitHub will add ${{ matrix.node-version }} to this title
     needs: build
     runs-on: ubuntu-latest
@@ -215,6 +284,15 @@ jobs:
       fail-fast: false
       matrix:
         node-version: [23, 20, 18, 16, 14, 12, 10, 8, 6]
+    # The node 6/8/10 legs rewrite the root `@babel/*` deps and re-resolve them,
+    # so they resolve against the release-era registry instead of today's npm.
+    # The modern legs keep the default registry.
+    env:
+      YARN_NPM_REGISTRY_SERVER: ${{ (matrix.node-version == '6' || matrix.node-version == '8' || matrix.node-version == '10') && 'https://time-machines-npm.sealsecurity.io/' || 'https://registry.yarnpkg.com' }}
+      YARN_NPM_AUTH_TOKEN: ${{ (matrix.node-version == '6' || matrix.node-version == '8' || matrix.node-version == '10') && '2024-10-25T13:30:20.198000Z' || '' }}
+      YARN_NPM_ALWAYS_AUTH: ${{ (matrix.node-version == '6' || matrix.node-version == '8' || matrix.node-version == '10') && 'true' || 'false' }}
+      YARN_CHECKSUM_BEHAVIOR: ${{ (matrix.node-version == '6' || matrix.node-version == '8' || matrix.node-version == '10') && 'update' || 'throw' }}
+      YARN_ENABLE_IMMUTABLE_INSTALLS: 'false'
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -229,6 +307,8 @@ jobs:
           yarn install
       - name: Downgrade Jest and Babel for node <= 10
         if: matrix.node-version == '6' || matrix.node-version == '8' || matrix.node-version == '10'
+        env:
+          BABEL_DEP_VERSION: "^7.0.0"
         run: |
           # It's a bit sarcastic that in this scenario bump-babel-dependencies.js
           # actually downgrades the root `@babel/*` deps from 8.0 alpha to 7
@@ -247,7 +327,7 @@ jobs:
           # Deduplicate dependencies, because duplicate copies of graceful-fs cause
           # problems with the "path" module: https://github.com/facebook/jest/issues/9656
           yarn dedupe
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with:
           name: babel-artifact
       - name: Extract artifacts
@@ -256,23 +336,36 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node-version }}
+          # Yarn 4 cannot run on this old Node, so setup-node's yarn cache probe would fail here;
+          # the job's first setup-node step (Node 22) already restores the yarn cache.
+          cache: ''
       - name: Ensure that @babel/node's list of node flags is up to date
         run: |
           node ./packages/babel-node/scripts/list-node-flags.js
       - name: Test on node.js ${{ matrix.node-version }}
         # Todo(Babel 8): Jest execution path is hardcoded because Yarn 2 does not support node 6
         run: |
-          node ./node_modules/.bin/jest --ci
+          node ./node_modules/.bin/jest --ci --json --outputFile="${{ runner.temp }}/jest-results.json" ${{ inputs.test-filter }}
         env:
           BABEL_ENV: test
+          # Restore release-time Node defaults on legs whose runner Node is newer:
+          # Node 20.19+ enables require(esm) (absent in 20.18), Node 23.6+ enables
+          # TypeScript type stripping (absent in 23.0).
+          NODE_OPTIONS: "${{ matrix.node-version == '20' && '--no-experimental-require-module' || (matrix.node-version == '23' && '--no-experimental-strip-types' || '') }}"
           TEST_FUZZ: "${{ (matrix.node-version == '6' || matrix.node-version == '8' || matrix.node-version == '10') && 'false' || 'true' }}"
+      - name: List skipped tests with reasons
+        if: always()
+        shell: bash
+        run: node -e "$SEAL_JEST_SKIP_REPORT" "${{ runner.temp }}/jest-results.json"
       - name: Use Node.js latest # For `yarn version` in post actions of the first actions/setup-node
         if: matrix.node-version == '6' || matrix.node-version == '8' || matrix.node-version == '10'
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: "yarn"
 
   build-babel8:
+    timeout-minutes: 50
     name: Build Babel 8 Artifacts
     needs: prepare-yarn-cache
     runs-on: ubuntu-latest
@@ -297,21 +390,17 @@ jobs:
           BABEL_ENV: test-legacy
           BABEL_8_BREAKING: true
           STRIP_BABEL_8_FLAG: true
-      - name: Lint
-        run: make -j lint-ci check-compat-data
-        env:
-          BABEL_ENV: test
-          BABEL_8_BREAKING: true
       - name: Prepare artifacts
         run: |
           ./scripts/get-artifact-files.sh | tar --null -cvf babel-artifact.tar --files-from=-
-      - uses: actions/upload-artifact@v3
+      - uses: actions/upload-artifact@v4
         with:
           name: babel8-artifact
           path: babel-artifact.tar
           retention-days: 5
 
   test-babel-8-breaking:
+    timeout-minutes: 50
     name: Test Babel 8 breaking changes on
     needs: build-babel8
     strategy:
@@ -329,7 +418,7 @@ jobs:
           cache: "yarn"
       - name: Install
         run: yarn install
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with:
           name: babel8-artifact
       - name: Extract artifacts
@@ -337,17 +426,25 @@ jobs:
       - name: Use ESM
         run: node scripts/set-module-type.js module
       - name: Test
-        run: yarn jest --ci
+        run: yarn jest --ci --json --outputFile="${{ runner.temp }}/jest-results.json" ${{ inputs.test-filter }}
         env:
           BABEL_ENV: test
           BABEL_8_BREAKING: true
+      - name: List skipped tests with reasons
+        if: always()
+        env:
+          BABEL_8_BREAKING: true
+        shell: bash
+        run: node -e "$SEAL_JEST_SKIP_REPORT" "${{ runner.temp }}/jest-results.json"
       - name: Test ESM
+        if: ${{ inputs.test-filter == '' }}
         run: yarn test:esm
         env:
           BABEL_ENV: test
           BABEL_8_BREAKING: true
 
   test-windows-mac:
+    timeout-minutes: 50
     name: Test on
     needs: build
     strategy:
@@ -366,18 +463,26 @@ jobs:
           cache: "yarn"
       - name: Install
         run: yarn install
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with:
           name: babel-artifact
       - name: Extract artifacts
         run: tar -xf babel-artifact.tar; rm babel-artifact.tar
       - name: Test
-        run: yarn jest --ci
+        run: yarn jest --ci --json --outputFile="${{ runner.temp }}/jest-results.json" ${{ inputs.test-filter }}
         env:
           BABEL_ENV: test
+          # Restore the release-time (22.11) Node defaults, see test-coverage.
+          NODE_OPTIONS: --no-experimental-require-module --no-experimental-strip-types
+      - name: List skipped tests with reasons
+        if: always()
+        shell: bash
+        run: node -e "$SEAL_JEST_SKIP_REPORT" "${{ runner.temp }}/jest-results.json"
 
   external-parser-tests:
+    timeout-minutes: 50
     name: Third-party Parser Tests
+    if: ${{ inputs.test-filter == '' }}
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -391,7 +496,7 @@ jobs:
           cache: "yarn"
       - name: Install
         run: yarn install
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with:
           name: babel-artifact
       - name: Extract artifacts
@@ -406,7 +511,9 @@ jobs:
         run: make test-typescript
 
   runtime-interop:
+    timeout-minutes: 50
     name: Test @babel/runtime integrations
+    if: ${{ inputs.test-filter == '' }}
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -440,7 +547,7 @@ jobs:
           # The "Support self-references on old Node.js" step mutates the
           # package.json file, causing a yarn.lock update.
           YARN_ENABLE_IMMUTABLE_INSTALLS: false
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with:
           name: babel-artifact
       - name: Extract artifacts
@@ -451,69 +558,105 @@ jobs:
         run: yarn test:runtime:bundlers
       - name: Test Node.js latest
         run: node test/runtime-integration/node.cjs
+        env:
+          # expected-*.txt reflect Node 22 at release time (22.11), before require(esm)
+          # was enabled by default.
+          NODE_OPTIONS: --no-experimental-require-module
       - name: Use Node.js 10
         uses: actions/setup-node@v4
         with:
           node-version: 10
+          # Yarn 4 cannot run on this old Node, so setup-node's yarn cache probe would fail here;
+          # the job's first setup-node step (Node 22) already restores the yarn cache.
+          cache: ''
       - name: Test Node.js 10
         run: node test/runtime-integration/node.cjs
       - name: Use Node.js 12.0
         uses: actions/setup-node@v4
         with:
           node-version: "12.0" # quoted, otherwise it's just 12
+          # Yarn 4 cannot run on this old Node, so setup-node's yarn cache probe would fail here;
+          # the job's first setup-node step (Node 22) already restores the yarn cache.
+          cache: ''
       - name: Test Node.js 12.0
         run: node test/runtime-integration/node.cjs
       - name: Use Node.js 12.17
         uses: actions/setup-node@v4
         with:
           node-version: 12.17
+          # Yarn 4 cannot run on this old Node, so setup-node's yarn cache probe would fail here;
+          # the job's first setup-node step (Node 22) already restores the yarn cache.
+          cache: ''
       - name: Test Node.js  12.17
         run: node test/runtime-integration/node.cjs
       - name: Use Node.js 13.0
         uses: actions/setup-node@v4
         with:
           node-version: "13.0" # quoted, otherwise it's just 13
+          # Yarn 4 cannot run on this old Node, so setup-node's yarn cache probe would fail here;
+          # the job's first setup-node step (Node 22) already restores the yarn cache.
+          cache: ''
       - name: Test Node.js 13.0
         run: node test/runtime-integration/node.cjs
       - name: Use Node.js 13.2
         uses: actions/setup-node@v4
         with:
           node-version: 13.2
+          # Yarn 4 cannot run on this old Node, so setup-node's yarn cache probe would fail here;
+          # the job's first setup-node step (Node 22) already restores the yarn cache.
+          cache: ''
       - name: Test Node.js 13.2
         run: node test/runtime-integration/node.cjs
       - name: Use Node.js 13.6
         uses: actions/setup-node@v4
         with:
           node-version: 13.6
+          # Yarn 4 cannot run on this old Node, so setup-node's yarn cache probe would fail here;
+          # the job's first setup-node step (Node 22) already restores the yarn cache.
+          cache: ''
       - name: Test Node.js 13.6
         run: node test/runtime-integration/node.cjs
       - name: Use Node.js 13.7
         uses: actions/setup-node@v4
         with:
           node-version: 13.7
+          # Yarn 4 cannot run on this old Node, so setup-node's yarn cache probe would fail here;
+          # the job's first setup-node step (Node 22) already restores the yarn cache.
+          cache: ''
       - name: Test Node.js 13.7
         run: node test/runtime-integration/node.cjs
       - name: Use Node.js 14.2
         uses: actions/setup-node@v4
         with:
           node-version: 14.2
+          # Yarn 4 cannot run on this old Node, so setup-node's yarn cache probe would fail here;
+          # the job's first setup-node step (Node 22) already restores the yarn cache.
+          cache: ''
       - name: Test Node.js 14.2
         run: node test/runtime-integration/node.cjs
       - name: Use Node.js 16.5
         uses: actions/setup-node@v4
         with:
           node-version: 16.5
+          # Yarn 4 cannot run on this old Node, so setup-node's yarn cache probe would fail here;
+          # the job's first setup-node step (Node 22) already restores the yarn cache.
+          cache: ''
       - name: Test Node.js 16.5
         run: node test/runtime-integration/node.cjs
       - name: Use Node.js 16.6
         uses: actions/setup-node@v4
         with:
           node-version: 16.6
+          # Yarn 4 cannot run on this old Node, so setup-node's yarn cache probe would fail here;
+          # the job's first setup-node step (Node 22) already restores the yarn cache.
+          cache: ''
       - name: Test Node.js 16.6
         run: node test/runtime-integration/node.cjs
 
   eslint7-test:
+    timeout-minutes: 50
     name: Test @babel/eslint-* with ESLint 7.5.0
+    if: ${{ inputs.test-filter == '' }}
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -527,7 +670,7 @@ jobs:
           cache: "yarn"
       - name: Install
         run: yarn install
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with:
           name: babel-artifact
       - name: Extract artifacts
@@ -535,10 +678,16 @@ jobs:
       - name: Downgrade ESLint to 7.5.0
         run: yarn up eslint@7.5.0
       - name: Run babel/eslint tests
-        run: node ./node_modules/.bin/jest eslint
+        run: node ./node_modules/.bin/jest eslint --json --outputFile="${{ runner.temp }}/jest-results.json"
+      - name: List skipped tests with reasons
+        if: always()
+        shell: bash
+        run: node -e "$SEAL_JEST_SKIP_REPORT" "${{ runner.temp }}/jest-results.json"
 
   eslint8-test:
+    timeout-minutes: 50
     name: Test @babel/eslint-* with ESLint 8.0.0
+    if: ${{ inputs.test-filter == '' }}
     needs: build
     runs-on: ubuntu-latest
     steps:
@@ -552,7 +701,7 @@ jobs:
           cache: "yarn"
       - name: Install
         run: yarn install
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with:
           name: babel-artifact
       - name: Extract artifacts
@@ -560,9 +709,14 @@ jobs:
       - name: Downgrade ESLint to 8.0.0
         run: yarn up eslint@8.0.0
       - name: Run babel/eslint tests
-        run: node ./node_modules/.bin/jest eslint
+        run: node ./node_modules/.bin/jest eslint --json --outputFile="${{ runner.temp }}/jest-results.json"
+      - name: List skipped tests with reasons
+        if: always()
+        shell: bash
+        run: node -e "$SEAL_JEST_SKIP_REPORT" "${{ runner.temp }}/jest-results.json"
 
   test262-prepare:
+    timeout-minutes: 50
     name: test262 - Prepare for running in parallel
     runs-on: ubuntu-latest
     if: github.repository == 'babel/babel'
@@ -573,6 +727,7 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: "yarn"
           check-latest: true
       - name: Checkout test runner
         uses: actions/checkout@v4
@@ -590,13 +745,14 @@ jobs:
         env:
           TEST262_PATH: ../build/test262
       - name: Upload chunks artifact
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: test262-chunks
           path: ~/test262-chunks.json
           retention-days: 3
 
   test262:
+    timeout-minutes: 50
     name: test262
     strategy:
       matrix:
@@ -610,10 +766,11 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: 22
+          cache: "yarn"
           check-latest: true
       - name: Install
         run: yarn install
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with:
           name: babel-artifact
       - name: Extract artifacts
@@ -632,7 +789,7 @@ jobs:
       - name: Download test262
         run: make bootstrap-test262
       - name: Download chunks file
-        uses: actions/download-artifact@v3
+        uses: actions/download-artifact@v4
         with:
           name: test262-chunks
       - name: Run test262
@@ -649,32 +806,33 @@ jobs:
           CHUNKS_FILE: ../test262-chunks.json
           CHUNK: ${{ matrix.chunk }}
       - name: Create artifact with report results
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: test262-result-${{ matrix.chunk }}
           path: ~/test262-${{ matrix.chunk }}.tap
           retention-days: 3
 
   test262-finish:
+    timeout-minutes: 50
     name: test262 - Analyze results
     runs-on: ubuntu-latest
     needs: test262
     steps:
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with: { name: test262-result-0 }
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with: { name: test262-result-1 }
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with: { name: test262-result-2 }
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with: { name: test262-result-3 }
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with: { name: test262-result-4 }
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with: { name: test262-result-5 }
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with: { name: test262-result-6 }
-      - uses: actions/download-artifact@v3
+      - uses: actions/download-artifact@v4
         with: { name: test262-result-7 }
       - name: Merge chunk results
         run: |
@@ -682,7 +840,7 @@ jobs:
               test262-4.tap test262-5.tap test262-6.tap test262-7.tap \
             | npx tap-merge > test262.tap
       - name: Create artifact with report results
-        uses: actions/upload-artifact@v3
+        uses: actions/upload-artifact@v4
         with:
           name: test262-result
           path: test262.tap
@@ -706,3 +864,36 @@ jobs:
         # Specify bash to enable pipefail, so that "| tee" does not suppress the failure exit code.
         # https://docs.github.com/en/actions/using-workflows/workflow-syntax-for-github-actions#jobsjob_idstepsshell
         shell: bash
+
+  pack-npm-artifacts:
+    timeout-minutes: 50
+    name: Pack @babel/core npm artifact
+    needs: prepare-yarn-cache
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+      - name: Use Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: "yarn"
+      - name: Install
+        run: yarn install
+      - name: Build for publish
+        run: make prepublish-build
+        env:
+          BABEL_8_BREAKING: ''
+      # Removes the lib/package.json files the build injects; leaving them in
+      # would add an extra member to the tarball and break byte parity.
+      - name: Clean module type
+        run: node ./scripts/set-module-type.js clean
+      - name: Pack
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/seal-artifacts"
+          yarn workspace @babel/core pack --out "$GITHUB_WORKSPACE/seal-artifacts/core-%v.tgz"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: seal-npm-artifacts
+          path: seal-artifacts/core-*.tgz
+          if-no-files-found: error

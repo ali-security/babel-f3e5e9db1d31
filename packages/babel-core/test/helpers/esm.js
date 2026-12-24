@@ -60,10 +60,22 @@ async function spawn(runner, filename, cwd = process.cwd()) {
       cwd,
       env: {
         ...process.env,
-        NODE_OPTIONS:
+        NODE_OPTIONS: [
           parseInt(process.versions.node) >= 23
             ? "--disable-warning=ExperimentalWarning"
             : "",
+          // Forward the flags CI sets to restore the Node defaults of the time
+          // (require(esm) / type stripping off) so the child behaves like its parent.
+          ...(process.env.NODE_OPTIONS || "")
+            .split(" ")
+            .filter(
+              f =>
+                f === "--no-experimental-require-module" ||
+                f === "--no-experimental-strip-types",
+            ),
+        ]
+          .filter(Boolean)
+          .join(" "),
       },
     },
   );
